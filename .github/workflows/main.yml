@@ -1,0 +1,216 @@
+nom : RDP
+
+
+sur:
+
+  workflow_dispatch :
+
+
+emplois:
+
+  RDP sécurisé :
+
+    fonctionne sur : Windows-latest
+
+    timeout-minutes : 3600
+
+
+    mesures:
+
+      - nom : Configurer les paramètres RDP principaux
+
+        courir: |
+
+          # Activer le Bureau à distance et désactiver l'authentification au niveau du réseau (si nécessaire)
+
+          Set-ItemProperty -Chemin 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+
+                             -Nom "fDenyTSConnections" -Valeur 0 -Forcer
+
+          Set-ItemProperty -Chemin 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+
+                             -Nom "UserAuthentication" -Valeur 0 -Forcer
+
+          Set-ItemProperty -Chemin 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+
+                             -Nom "SecurityLayer" -Valeur 0 -Force
+
+
+          # Supprimez toute règle existante portant le même nom pour éviter les doublons
+
+          nom de la règle de suppression du pare-feu netsh advfirewall="RDP-Tailscale"
+
+         
+
+          # Pour les tests, autorisez toute connexion entrante sur le port 3389
+
+          netsh advfirewall pare-feu ajouter la règle nom="RDP-Tailscale" `
+
+            dir=en action=autoriser protocole=TCP localport=3389
+
+
+          # (Facultatif) Redémarrez le service Bureau à distance pour garantir que les modifications prennent effet
+
+          Redémarrer-Service -Nom TermService -Force
+
+
+      - nom : créer un utilisateur RDP avec un mot de passe sécurisé
+
+        courir: |
+
+          Ajouter-Type -AssemblyName Système.Sécurité
+
+          $charSet = @{
+
+              Supérieur = [char[]](65..90) # AZ
+
+              Inférieur = [char[]](97..122) # az
+
+              Nombre = [char[]](48..57) # 0-9
+
+              Spécial = ([char[]](33..47) + [char[]](58..64) +
+
+                         [char[]](91..96) + [char[]](123..126)) # Caractères spéciaux
+
+          }
+
+          $rawPassword = @()
+
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+
+          $password = -join ($rawPassword | Trier-Objet { Get-Random })
+
+          $securePass = Convertir en chaîne sécurisée $password -AsPlainText -Force
+
+          New-LocalUser -Nom "RDP" -Mot de passe $securePass -AccountNeverExpires
+
+          Add-LocalGroupMember -Groupe « Administrateurs » -Membre « RDP »
+
+          Add-LocalGroupMember -Groupe « Utilisateurs du Bureau à distance » -Membre « RDP »
+
+         
+
+          echo "RDP_CREDS=Utilisateur : RDP | Mot de passe : $password" >> $env:GITHUB_ENV
+
+         
+
+          si (-pas (Get-LocalUser -Name "RDP")) {
+
+              Erreur d'écriture « Échec de la création de l'utilisateur »
+
+              sortie 1
+
+          }
+
+
+      - nom : Installer Tailscale
+
+        courir: |
+
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+         
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+
+          Démarrer le processus msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+
+          Supprimer l'élément $installerPath -Force
+
+
+      - nom : Établir une connexion Tailscale
+
+        courir: |
+
+          # Ouvrez Tailscale avec la clé d'authentification fournie et définissez un nom d'hôte unique
+
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" jusqu'à --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+
+         
+
+          # Attendez que Tailscale attribue une IP
+
+          $tsIP = $null
+
+          $retries = 0
+
+          pendant que (-pas $tsIP -et $retries -lt 10) {
+
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+
+              Début-Sommeil - Secondes 5
+
+              $retries++
+
+          }
+
+         
+
+          si (-pas $tsIP) {
+
+              Erreur d'écriture « IP Tailscale non attribuée. Sortie. »
+
+              sortie 1
+
+          }
+
+          écho "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+     
+
+      - nom : Vérifier l'accessibilité RDP
+
+        courir: |
+
+          Hôte d'écriture « IP Tailscale : $env:TAILSCALE_IP »
+
+         
+
+          # Tester la connectivité à l'aide de Test-NetConnection sur l'IP Tailscale sur le port 3389
+
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+
+          si (-pas $testResult.TcpTestSucceeded) {
+
+              Erreur d'écriture « La connexion TCP au port RDP 3389 a échoué »
+
+              sortie 1
+
+          }
+
+          Write-Host « Connectivité TCP réussie ! »
+
+
+      - nom : Maintenir la connexion
+
+        courir: |
+
+          Hôte d'écriture "`n=== ACCÈS RDP ==="
+
+          Write-Host « Adresse : $env:TAILSCALE_IP »
+
+          Write-Host « Nom d'utilisateur : RDP »
+
+          Write-Host « Mot de passe : $(echo $env:RDP_CREDS) »
+
+          Hôte d'écriture "==================`n"
+
+         
+
+          # Garder le coureur actif indéfiniment (ou jusqu'à ce qu'il soit annulé manuellement)
+
+          tandis que ($true) {
+
+              Write-Host « [$(Get-Date)] RDP actif – Utilisez Ctrl+C dans le flux de travail pour terminer »
+
+              Début-Sommeil - Secondes 300
+
+          }
